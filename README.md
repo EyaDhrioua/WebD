@@ -49,13 +49,13 @@ Ne jamais enregistrer `.env` dans Git. Pour voir le mode utilisé : `docker comp
 
 | Service | Membre | Port | Base | Nom dans Eureka |
 |---|---|---|---|---|
-| Hébergement | Lina Kazdaghli | 8088 | PostgreSQL `accommodation_db` | `ACCOMMODATION` |
-| Réservation | Nermine Karoui | 8082 | PostgreSQL `reservation_db` | `RESERVATION` |
-| Maintenance | Isra Khlifi | 8083 | MySQL `maintenance_db` | `MAINTENANCE` |
-| Colocation | Samar Masmoudi | 8084 | MySQL `colocation_db` | `COLOCATION` |
-| Facturation | Mohamed Khouni | 8085 | PostgreSQL `facturation_db` | `FACTURATION` |
-| Notification | Molka Kammoun | 8086 | MySQL `notification_db` | `NOTIFICATION-SERVICE` |
-| **User (partagé)** | Équipe | 8087 | PostgreSQL `user_db` | `USER` |
+  | Hébergement |Manoubi ksouri| 8088 | PostgreSQL `accommodation_db` | `ACCOMMODATION` |
+| Réservation |Maram Mohamed | 8082 | PostgreSQL `reservation_db` | `RESERVATION` |
+| Maintenance | omaima bouzekri | 8083 | MySQL `maintenance_db` | `MAINTENANCE` |
+| Colocation | Eya dhrioua | 8084 | MySQL `colocation_db` | `COLOCATION` |
+| Facturation |Mohamed Yassine Mlaouah | 8085 | PostgreSQL `facturation_db` | `FACTURATION` |
+| Avis |Oumaima boulabiar | 8086 | MySQL `notification_db` | `NOTIFICATION-SERVICE` |
+| **User ** |mohamed amine rebaya | 8087 | PostgreSQL `user_db` | `USER` |
 
 Chaque service a son guide dans `Backend/<service>/README.md` (Colocation : dans son dossier `src`).
 
