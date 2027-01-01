@@ -1,0 +1,250 @@
+# Memoire limitee (tout le projet tient dans Docker Desktop) et meme fuseau horaire pour tous les services.
+x-java: &java
+  TZ: "Africa/Tunis"
+  JAVA_TOOL_OPTIONS: "-Xmx192m -Xss512k -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=64m"
+  MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+
+# Un service est "healthy" quand il repond vraiment : les autres attendent ce moment pour demarrer.
+x-health: &health
+  interval: 10s
+  timeout: 5s
+  retries: 30
+  start_period: 20s
+
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: stayeasy, POSTGRES_PASSWORD: stayeasy }
+    ports: ["${POSTGRES_PORT:-5432}:5432"]
+    volumes: ["postgres_data:/var/lib/postgresql/data","./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql"]
+    healthcheck: { test: ["CMD-SHELL","pg_isready -h 127.0.0.1 -U stayeasy"], interval: 5s, retries: 20 }
+  mysql:
+    image: mysql:8.4
+    environment: { MYSQL_ROOT_PASSWORD: root }
+    ports: ["${MYSQL_PORT:-3306}:3306"]
+    volumes: ["mysql_data:/var/lib/mysql","./infra/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql"]
+    healthcheck: { test: ["CMD","mysqladmin","ping","-h","127.0.0.1","-proot"], interval: 5s, retries: 30 }
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    ports: ["${RABBIT_AMQP_PORT:-5672}:5672","${RABBIT_UI_PORT:-15672}:15672"]
+    volumes: ["rabbitmq_data:/var/lib/rabbitmq"]
+    healthcheck: { test: ["CMD","rabbitmq-diagnostics","-q","ping"], interval: 10s, retries: 20 }
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: ["start-dev", "--import-realm", "--spi-theme--welcome-theme=stayeasy"]
+    ports: ["8180:8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: "http://localhost:8180"
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx512m"
+    volumes:
+      - "keycloak_data:/opt/keycloak/data"
+      - "./infra/keycloak/stayeasy-realm.json:/opt/keycloak/data/import/stayeasy-realm.json"
+      - "./infra/keycloak/themes/stayeasy:/opt/keycloak/themes/stayeasy"
+    # L'image n'a pas curl : bash lit la page du realm "stayeasy".
+    healthcheck:
+      <<: *health
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /realms/stayeasy HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+  eureka:
+    build: ./infra/eureka-server
+    ports: ["8761:8761"]
+    environment: *java
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8761/eureka/apps"] }
+  api-gateway:
+    build: ./infra/api-gateway
+    ports: ["9000:9000"]
+    environment:
+      <<: *java
+      EUREKA_URL: "http://eureka:8761/eureka"
+      KEYCLOAK_ISSUER: "http://localhost:8180/realms/stayeasy"
+      KEYCLOAK_JWK: "http://keycloak:8080/realms/stayeasy/protocol/openid-connect/certs"
+      GATEWAY_SECURITY_ENABLED: "true"
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:9000/actuator/health/readiness"] }
+    depends_on:
+      eureka: { condition: service_healthy }
+      keycloak: { condition: service_healthy }
+  accommodation-service:
+    build: ./Backend/accommodation-service
+    ports: ["8088:8088"]
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8088/actuator/health/readiness"] }
+    environment:
+      <<: *java
+      DB_URL: "jdbc:postgresql://postgres:5432/accommodation_db"
+      DB_USER: stayeasy
+      DB_PASSWORD: stayeasy
+      EUREKA_URL: "http://eureka:8761/eureka"
+      RABBIT_HOST: rabbitmq
+      KEYCLOAK_ISSUER: "http://localhost:8180/realms/stayeasy"
+      KEYCLOAK_JWK: "http://keycloak:8080/realms/stayeasy/protocol/openid-connect/certs"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-stayeasy-internal-development-token-change-me}"
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+  reservation-service:
+    build: ./Backend/reservation-service
+    ports: ["8082:8082"]
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8082/actuator/health/readiness"] }
+    environment:
+      <<: *java
+      DB_URL: "jdbc:postgresql://postgres:5432/reservation_db"
+      DB_USER: stayeasy
+      DB_PASSWORD: stayeasy
+      EUREKA_URL: "http://eureka:8761/eureka"
+      RABBIT_HOST: rabbitmq
+      KEYCLOAK_ISSUER: "http://localhost:8180/realms/stayeasy"
+      KEYCLOAK_JWK: "http://keycloak:8080/realms/stayeasy/protocol/openid-connect/certs"
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+  maintenance-service:
+    build: ./Backend/maintenance-service
+    ports: ["8083:8083"]
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8083/actuator/health/readiness"] }
+    environment: { <<: *java, DB_URL: "jdbc:mysql://mysql:3306/maintenance_db?allowPublicKeyRetrieval=true&useSSL=false", DB_PASSWORD: root, EUREKA_URL: "http://eureka:8761/eureka", RABBIT_HOST: rabbitmq, INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-stayeasy-internal-development-token-change-me}" }
+    depends_on:
+      mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+  colocation-service:
+    build: ./Backend/colocation-service
+    ports: ["8084:8084"]
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8084/actuator/health/readiness"] }
+    environment:
+      <<: *java
+      DB_URL: "jdbc:mysql://mysql:3306/colocation_db?allowPublicKeyRetrieval=true&useSSL=false"
+      DB_USER: root
+      DB_PASSWORD: root
+      EUREKA_URL: "http://eureka:8761/eureka"
+      RABBIT_HOST: rabbitmq
+      KEYCLOAK_ISSUER: "http://localhost:8180/realms/stayeasy"
+      KEYCLOAK_JWK: "http://keycloak:8080/realms/stayeasy/protocol/openid-connect/certs"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-stayeasy-internal-development-token-change-me}"
+    depends_on:
+      mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+  facturation-service:
+    build: ./Backend/facturation-service
+    ports: ["8085:8085"]
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8085/actuator/health/readiness"] }
+    environment:
+      <<: *java
+      DB_URL: "jdbc:postgresql://postgres:5432/facturation_db"
+      EUREKA_URL: "http://eureka:8761/eureka"
+      RABBIT_HOST: rabbitmq
+      KEYCLOAK_ISSUER: "http://localhost:8180/realms/stayeasy"
+      KEYCLOAK_JWK: "http://keycloak:8080/realms/stayeasy/protocol/openid-connect/certs"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-stayeasy-internal-development-token-change-me}"
+      MOLLIE_API_KEY: "${MOLLIE_API_KEY:-}"
+      MOLLIE_BASE_URL: "${MOLLIE_BASE_URL:-https://api.mollie.com/v2}"
+      MOLLIE_WEBHOOK_URL: "${MOLLIE_WEBHOOK_URL:-}"
+      MOLLIE_REDIRECT_URL: "${MOLLIE_REDIRECT_URL:-http://localhost:3000/payment-return}"
+      MOLLIE_CURRENCY: "${MOLLIE_CURRENCY:-EUR}"
+      PAYMENT_MOCK: "${PAYMENT_MOCK:-}"
+      PAYMENT_DELAY: "${PAYMENT_DELAY:-15m}"
+      OVERDUE_CHECK_INTERVAL: "${OVERDUE_CHECK_INTERVAL:-PT1M}"
+      MAIL_HOST: "${MAIL_HOST:-smtp.gmail.com}"
+      MAIL_PORT: "${MAIL_PORT:-587}"
+      MAIL_USERNAME: "${MAIL_USERNAME:-}"
+      MAIL_PASSWORD: "${MAIL_PASSWORD:-}"
+      MAIL_FROM: "${MAIL_FROM:-}"
+      MAIL_SMTP_AUTH: "${MAIL_SMTP_AUTH:-true}"
+      MAIL_SMTP_STARTTLS: "${MAIL_SMTP_STARTTLS:-true}"
+      APP_MAIL_ENABLED: "${APP_MAIL_ENABLED:-false}"
+      APP_MAIL_TEST_RECIPIENT: "${APP_MAIL_TEST_RECIPIENT:-}"
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+  notification-service:
+    build: ./Backend/notification-service
+    ports: ["8086:8086"]
+    healthcheck: { <<: *health, test: ["CMD","curl","-fsS","-o","/dev/null","http://localhost:8086/actuator/health/readiness"] }
+    environment:
+      <<: *java
+      DB_URL: "jdbc:mysql://mysql:3306/notification_db?allowPublicKeyRetrieval=true&useSSL=false"
+      DB_PASSWORD: "root"
+      EUREKA_URL: "http://eureka:8761/eureka"
+      RABBIT_HOST: rabbitmq
+      USER_MOCK_ENABLED: "false"
+      USER_MOCK_FALLBACK: "false"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-stayeasy-internal-development-token-change-me}"
+    depends_on:
+      mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+      user-service: { condition: service_healthy }
+  user-service:
+    build: ./Backend/user-service
+    ports: ["8087:8087"]
+    environment:
+      TZ: "Africa/Tunis"
+      DB_URL: "postgresql://stayeasy:stayeasy@postgres:5432/user_db"
+      RABBIT_URL: "amqp://guest:guest@rabbitmq:5672"
+      EUREKA_HOST: eureka
+      EUREKA_INSTANCE_HOST: user-service
+      KEYCLOAK_URL: "http://keycloak:8080"
+      KEYCLOAK_ISSUER: "http://localhost:8180/realms/stayeasy"
+      INTERNAL_API_TOKEN: "${INTERNAL_API_TOKEN:-stayeasy-internal-development-token-change-me}"
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      eureka: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:8087/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+  # Boîte e-mail de test de la facturation (facultatif) : docker compose --profile mailhog up -d mailhog
+  mailhog:
+    image: mailhog/mailhog:latest
+    profiles: ["mailhog"]
+    ports: ["1025:1025", "8025:8025"]
+  frontend:
+    build: ./Frontend
+    ports: ["3000:80"]
+    depends_on:
+      api-gateway: { condition: service_healthy }
+  # Surveillance : Prometheus lit les mesures de chaque service, Grafana les affiche (http://localhost:3001).
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
+    volumes: ["./infra/monitoring/prometheus:/etc/prometheus:ro","prometheus_data:/prometheus"]
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports: ["${GRAFANA_PORT:-3001}:3000"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD:-admin}"
+      # En local, le tableau de bord se regarde sans se connecter (lecture seule).
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_LANGUAGE: fr-FR
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/stayeasy.json
+    volumes:
+      - "./infra/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro"
+      - "./infra/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro"
+      - "grafana_data:/var/lib/grafana"
+    depends_on: [prometheus]
+
+# Les donnees restent apres "docker compose down" (elles sont effacees seulement avec "down -v").
+volumes:
+  postgres_data:
+  mysql_data:
+  rabbitmq_data:
+  keycloak_data:
+  prometheus_data:
+  grafana_data:
+
+# Reseau prive : les conteneurs se parlent par leur nom (mysql, eureka, keycloak...).
+networks:
+  default:
+    driver: bridge
